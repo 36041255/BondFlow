@@ -38,3 +38,10 @@ PocketXMol
 mydata
 exps
 DiffPepBuilder
+outputs/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
