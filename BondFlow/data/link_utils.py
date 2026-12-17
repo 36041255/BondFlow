@@ -360,6 +360,8 @@ def get_valid_links(
     i_indices, j_indices = torch.where(torch.triu(bond_cpu > 0.5, diagonal=1))
 
     def _override_atom(idx: int, orig_name: str) -> str:
+        if orig_name not in {'N', 'C'}:
+            return orig_name
         try:
             if head_mask is not None and bool(head_mask[idx]):
                 return 'N'
@@ -373,8 +375,7 @@ def get_valid_links(
         res1_num = int(scpu[i].item())
         res2_num = int(scpu[j].item())
 
-        # Check if head_mask/tail_mask will override atoms to N/C
-        # If so, treat as ALL,ALL (peptide bond) instead of residue-specific rules
+        # Terminal C-N geometry is checked alongside residue-specific side-chain links.
         is_head_i = head_mask is not None and bool(head_mask[i]) if head_mask is not None else False
         is_tail_i = tail_mask is not None and bool(tail_mask[i]) if tail_mask is not None else False
         is_head_j = head_mask is not None and bool(head_mask[j]) if head_mask is not None else False
@@ -403,6 +404,11 @@ def get_valid_links(
                             break
                 if rules:
                     break
+            pair_rules = (link_info.bond_spec.get((res1_num, res2_num)) or
+                          link_info.bond_spec.get((res2_num, res1_num)) or [])
+            sidechain_rules = [r for r in pair_rules
+                               if {r.get('atom1'), r.get('atom2')} != {'C', 'N'}]
+            rules = sidechain_rules + (rules or [])
         else:
             # Normal case: use residue-specific rules
             rules = link_info.bond_spec.get((res1_num, res2_num))

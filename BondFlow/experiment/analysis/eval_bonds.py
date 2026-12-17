@@ -24,8 +24,16 @@ def read_bonds_txt(path: str, pdb_idx: List[Tuple[str, str]]) -> Set[Tuple[int, 
     Reads bonds_x.txt saved by _save_bond_info and returns a set of residue index pairs (i,j), i<j.
     """
     pair_set: Set[Tuple[int, int]] = set()
-    idx_map: Dict[Tuple[str, str], int] = {tuple(map(str, k)): int(k[1]) for i, k in enumerate(pdb_idx)}
-    print(idx_map)
+    # `pdb_idx` is padded with a duplicate first/last residue by the feature
+    # loader. Map author IDs back to coordinate-array positions, skipping those
+    # outer sentinels; author residue numbers are not array indices.
+    positions: Dict[Tuple[str, str], List[int]] = {}
+    for i, key in enumerate(pdb_idx):
+        positions.setdefault(tuple(map(str, key)), []).append(i)
+    idx_map = {}
+    for key, values in positions.items():
+        interior = [i for i in values if i not in {0, len(pdb_idx) - 1}]
+        idx_map[key] = interior[0] if interior else values[0]
     with open(path, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -123,9 +131,15 @@ def auc_from_scores(scores: List[float], labels: List[int]) -> float:
 
 def _compute_chain_terminals(pdb_idx: List[Tuple[str, str]]) -> Set[int]:
     """Return indices that are chain termini (first and last residue of each chain)."""
+    active = list(range(len(pdb_idx)))
+    if len(active) >= 2 and pdb_idx[0] == pdb_idx[1]:
+        active.pop(0)
+    if len(active) >= 2 and pdb_idx[-1] == pdb_idx[-2]:
+        active.pop()
     first_seen: Dict[str, int] = {}
     last_seen: Dict[str, int] = {}
-    for k, (chain_id, _res) in enumerate(pdb_idx):
+    for k in active:
+        chain_id, _res = pdb_idx[k]
         if chain_id not in first_seen:
             first_seen[chain_id] = k
         last_seen[chain_id] = k

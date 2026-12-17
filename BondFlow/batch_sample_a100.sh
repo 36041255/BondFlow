@@ -10,6 +10,7 @@
 #SBATCH --chdir=/home/xjt/BondFlow/BondFlow
 #SBATCH -o slurm_sample_a100.%j.out
 #SBATCH -e slurm_sample_a100.%j.err
+#SBATCH --mem=64G
 
 set -euo pipefail
 

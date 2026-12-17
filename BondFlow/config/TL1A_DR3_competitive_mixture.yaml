@@ -1,0 +1,226 @@
+model:
+  type: apm_backbone
+  sidechain_model_type: null
+  model_config_path: BondFlow/config/model.yaml
+
+inference:
+  num_designs: 8
+  num_cycle: 4
+  motif_sampling: per_batch  # Draw one motif and length for each batch of eight.
+  diverse_linkers: true  # Each row gets its own linker lengths and feasible block order.
+  output_prefix: BondFlow/experiment/cyclize/TL1A/DR3_competitive_mixture_short_gaps/
+  peptide_closure_steps: 160  # Fit free chain A residues to trans peptide geometry before side-chain refinement.
+  write_trajectory: false
+  inference_step: 200
+  seed: 42
+
+design_config:
+  use_partial_diffusion: false
+  input_pdb: BondFlow/experiment/cyclize/TL1A/fold_tl1a_dr3_3_model_0.cif
+  # TL1A residues within 8 Å of the DR3 motifs, padded by two sequence neighbors.
+  # A/42 also contacts the relaxed A pilot within 6 Å.
+  # Input A/C are sampled as B/C. The motif and free peptide residues form sampled chain A.
+  contigs:
+    - ["A/10-21:seq_FIX:str_FIX", "A/30-42:seq_FIX:str_FIX", "A/66-73:seq_FIX:str_FIX",
+       "A/117-124:seq_FIX:str_FIX", "A/143-159:seq_FIX:str_FIX"]
+    - ["C/20-29:seq_FIX:str_FIX", "C/71-107:seq_FIX:str_FIX", "C/109-116:seq_FIX:str_FIX",
+       "C/132-139:seq_FIX:str_FIX", "C/142-150:seq_FIX:str_FIX"]
+  length: null
+  partial_t: null
+  write_full_chains: ['A', 'B', 'C']
+  bond_condition:
+    - "A/start-A/start|A:0:FIX"
+    - "A/end-A/end|A:0:FIX"
+    - "A|B"
+    - "A|C"
+    - "B|B"
+    - "B|C"
+    - "C|C"
+    # Input Cys C/75 and C/115 become C/15 and C/54 after cropping.
+    - "C/15-C/15|C/54-C/54:1:FIX"
+
+  # Across batches, prefer the least used total lengths in the sampled motif range.
+  # Variant weight defaults to 1. Linker minima depend on the template geometry.
+  # Alternative orders keep residues *within* a block in their original direction.
+  # DR3 numbering is CIF chain D + 24. Keep the 2- and 1-residue native gaps
+  # W81 -> H84 and E124 -> Q126, with amino acid identities still sampled.
+  # N86 -> R91 and R91 -> D96 allow 4-5 residues. Cross-region and reordered
+  # spans use separate ranges for their actual endpoints. These are sampling
+  # bounds. Check closure and clashes in the resulting structures.
+  # Extend the flanks to reach 35 aa while keeping internal linker bounds. AD stays at 26-34 aa.
+  motif_variants:
+    A:
+      length: [12, 35]
+      contig: ["New_1-16", "D/57-57:seq_FIX:str_FIX", "New_2-2", "D/60-62:seq_FIX:str_FIX", "New_3-16"]
+      alternative_contigs:
+        - ["New_2-14", "D/60-62:seq_FIX:str_FIX", "New_4-6", "D/57-57:seq_FIX:str_FIX",
+           "New_2-14"]
+      hotspots: ["C/100", "C/101", "C/103"]
+    B:
+      length: [12, 35]
+      contig: ["New_3-20", "D/72-74:seq_FIX:str_FIX", "New_3-20"]
+      hotspots: ["A/16", "A/69", "A/147"]
+    C:
+      length: [13, 35]
+      contig: ["New_2-14", "D/67-67:seq_FIX:str_FIX", "New_4-5", "D/72-74:seq_FIX:str_FIX", "New_2-14"]
+      alternative_contigs:
+        - ["New_2-12", "D/72-74:seq_FIX:str_FIX", "New_7-10", "D/67-67:seq_FIX:str_FIX",
+           "New_2-12"]
+      hotspots: ["A/13", "A/14", "A/16", "A/69", "A/147"]
+    D:
+      length: [12, 35]
+      contig: ["New_2-16", "D/100-100:seq_FIX:str_FIX", "New_1-1", "D/102-105:seq_FIX:str_FIX", "New_3-16"]
+      alternative_contigs:
+        - ["New_2-14", "D/102-105:seq_FIX:str_FIX", "New_4-6", "D/100-100:seq_FIX:str_FIX",
+           "New_2-14"]
+      hotspots: ["A/120", "C/74", "C/86", "C/88"]
+    AB:
+      length: [21, 35]
+      contig: ["New_2-8", "D/57-57:seq_FIX:str_FIX", "New_2-2", "D/60-62:seq_FIX:str_FIX",
+               "New_8-12", "D/72-74:seq_FIX:str_FIX", "New_2-8"]
+      alternative_contigs:
+        - ["New_2-8", "D/60-62:seq_FIX:str_FIX", "New_4-6", "D/57-57:seq_FIX:str_FIX",
+           "New_8-12", "D/72-74:seq_FIX:str_FIX", "New_2-8"]
+      hotspots: ["C/100", "C/101", "C/103", "A/16", "A/69", "A/147"]
+    AC:
+      length: [22, 35]
+      contig: ["New_2-9", "D/57-57:seq_FIX:str_FIX", "New_2-2", "D/60-62:seq_FIX:str_FIX",
+               "New_4-5", "D/67-67:seq_FIX:str_FIX", "New_4-5", "D/72-74:seq_FIX:str_FIX", "New_2-9"]
+      alternative_contigs:
+        - ["New_2-8", "D/60-62:seq_FIX:str_FIX", "New_4-6", "D/57-57:seq_FIX:str_FIX",
+           "New_5-7", "D/67-67:seq_FIX:str_FIX", "New_4-5", "D/72-74:seq_FIX:str_FIX", "New_2-8"]
+      hotspots: ["C/100", "C/101", "C/103", "A/13", "A/14", "A/16", "A/69", "A/147"]
+    BD:
+      length: [18, 35]
+      contig: ["New_2-10", "D/72-74:seq_FIX:str_FIX", "New_4-8", "D/100-100:seq_FIX:str_FIX",
+               "New_1-1", "D/102-105:seq_FIX:str_FIX", "New_2-10"]
+      alternative_contigs:
+        - ["New_2-9", "D/100-100:seq_FIX:str_FIX", "New_1-1", "D/102-105:seq_FIX:str_FIX",
+           "New_6-10", "D/72-74:seq_FIX:str_FIX", "New_2-9"]
+      hotspots: ["A/16", "A/69", "A/147", "A/120", "C/74", "C/86", "C/88"]
+    A_R91:
+      length: [15, 35]
+      contig: ["New_2-13", "D/57-57:seq_FIX:str_FIX", "New_2-2", "D/60-62:seq_FIX:str_FIX",
+               "New_4-5", "D/67-67:seq_FIX:str_FIX", "New_2-13"]
+      alternative_contigs:
+        - ["New_2-10", "D/60-62:seq_FIX:str_FIX", "New_4-6", "D/57-57:seq_FIX:str_FIX",
+           "New_5-7", "D/67-67:seq_FIX:str_FIX", "New_2-10"]
+      hotspots: ["C/100", "C/101", "C/103", "A/13", "A/14"]
+    AD:
+      length: [26, 34]
+      # D -> A (26-34 aa). Connect Q129 to W81 with 10-14 new residues.
+      contig: ["New_2-4", "D/100-100:seq_FIX:str_FIX", "New_1-1", "D/102-105:seq_FIX:str_FIX",
+               "New_10-14", "D/57-57:seq_FIX:str_FIX", "New_2-2", "D/60-62:seq_FIX:str_FIX", "New_2-4"]
+      # A -> D (30-34 aa). Connect N86 to E124 with 14-16 new residues.
+      alternative_contigs:
+        - ["New_2-4", "D/57-57:seq_FIX:str_FIX", "New_2-2", "D/60-62:seq_FIX:str_FIX",
+           "New_14-16", "D/100-100:seq_FIX:str_FIX", "New_1-1", "D/102-105:seq_FIX:str_FIX", "New_2-4"]
+      hotspots: ["C/100", "C/101", "C/103", "A/120", "C/74", "C/86", "C/88"]
+
+interpolant:
+  min_t: 0.01
+  cache_dir: ./cache
+  rots:
+    corrupt: true
+    sample_schedule: exp
+    exp_rate: 10
+  trans:
+    corrupt: true
+    sample_schedule: linear
+  aatypes:
+    corrupt: true
+    interpolant_type: masking
+    temp: 0.1
+    noise: 20.0
+    do_purity: true
+  ss:
+    corrupt: true
+    sample_schedule: linear
+    prior_mix_lambda: 1.0
+  sampling:
+    num_timesteps: ${inference.inference_step}
+    self_condition: false
+
+preprocess:
+  sigma_perturb: 0
+  rotation_perturb: false
+  link_config: BondFlow/config/link.csv
+  allatom_backend: apm
+
+guidance:
+  list:
+    - name: soft_bond_count
+      region: "A|A"
+      region_mode: include
+      mode: at_least_N
+      target_N: 1
+      power_sum_beta: 1
+      weight: 1
+      n_steps: 5
+      eps: 1e-8
+      schedule: exp
+      power: 0
+      min_t: 0.002
+      min_bond_distance: 3
+      suppress_adjacent_weight: 0.1
+    - name: type_soft_bond_count
+      link_csv_path: ${preprocess.link_config}
+      region: "A|A"
+      reference_space: design
+      region_mode: include
+      stage: both
+      bond_step: 1
+      seq_step: 0.2
+      unpaired_cys_weight: 0.2
+      n_steps: 5
+      sinkhorn_iters: 5
+      schedule: exp
+      power: 0
+      min_bond_distance: 3
+      entropy_weight: 0
+      entropy_mode: effective
+      types:
+        - name: disulfide
+          mode: at_least_N
+          target_N: 1
+          loss_type: mse
+          weight: 6.0
+
+    - name: type_soft_bond_count
+      link_csv_path: ${preprocess.link_config}
+      region: "A|A"
+      reference_space: design
+      region_mode: include
+      stage: both
+      bond_step: 1
+      seq_step: 0.0
+      n_steps: 5
+      sinkhorn_iters: 5
+      schedule: exp
+      power: 0
+      min_bond_distance: 2
+      entropy_weight: 0
+      entropy_mode: effective
+      types:
+        - name: isopeptide
+          mode: exact_N
+          target_N: 0
+          loss_type: mse
+          weight: 10.0
+        - name: lactone
+          mode: exact_N
+          target_N: 0
+          loss_type: mse
+          weight: 10.0
+    - name: clash
+      link_csv_path: ${preprocess.link_config}
+      start_t: 0.5
+      weight: 0.1
+      n_steps: 2
+    - name: logits_bias
+      # A R N D C Q E G H I L K M F P S T W Y V
+      bias: [0, 0, 0, 0, 0, 0, 0, -1.5, 0, 0, 0, 0, 0, 0, 0, -0.5, 0, 0, 0, 0]
+      weight: 5
+      schedule: linear
+      power: 0
+      auto_update_positions: false

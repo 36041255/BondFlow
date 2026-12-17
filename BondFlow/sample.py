@@ -5,6 +5,7 @@ import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 from BondFlow.models.sampler import Sampler
 import BondFlow.data.utils as iu
+from BondFlow.experiment.model_eval.performance import StageTimings
 
 def find_project_root(start_path=None):
     """
@@ -148,8 +149,26 @@ def resolve_config_paths(cfg, config_dir, project_root=None):
         # 将 out_dir 添加到配置中，方便后续使用
         cfg.inference.out_dir = out_dir
 
+def configure_sampling_seed(cfg, device_type, gpu_id, batch_range, pool_seed_offset=None):
+    """Set a deterministic worker seed without requiring a template seed."""
+    base_seed = getattr(cfg.inference, "seed", None) if hasattr(cfg, "inference") else None
+    if pool_seed_offset is not None:
+        seed = int(pool_seed_offset) if base_seed is None else int(base_seed) + int(pool_seed_offset)
+    elif base_seed is None:
+        return None
+    else:
+        worker_offset = int(batch_range[0])
+        if device_type == "cuda" and gpu_id is not None:
+            worker_offset += int(gpu_id) * 1000
+        seed = int(base_seed) + worker_offset
+    cfg.inference.seed = int(seed) % (2 ** 32)
+    return cfg.inference.seed
+
+
 def run_sampling_worker(device_str, cfg_path, num_designs, num_cycle, num_timesteps, 
-                        write_trajectory, out_dir, use_partial_diffusion, batch_range):
+                        write_trajectory, out_dir, use_partial_diffusion, batch_range,
+                        model_cache=None, profiler=None, pool_seed_offset=None,
+                        output_index_offset=0, report_motif_positions=False):
     """
     单个设备上的采样工作函数（支持CPU和GPU）
     
@@ -163,6 +182,8 @@ def run_sampling_worker(device_str, cfg_path, num_designs, num_cycle, num_timest
         out_dir: 输出目录
         use_partial_diffusion: 是否使用部分扩散
         batch_range: (start_batch, end_batch) 该设备处理的批次范围
+        output_index_offset: Added to each output index.
+        report_motif_positions: Record the fixed peptide positions in the return metadata.
     """
     # 设置设备
     device = torch.device(device_str)
@@ -180,20 +201,32 @@ def run_sampling_worker(device_str, cfg_path, num_designs, num_cycle, num_timest
     print(f"[{device_label}] Starting sampling on device {device}, processing batches {batch_range[0]} to {batch_range[1]-1}")
     
     cfg = OmegaConf.load(cfg_path)
-    # Multi-process safety: avoid identical RNG streams across workers when seed is fixed.
-    # Keep runs reproducible by deriving a deterministic per-worker seed offset.
+    # Multi-process safety: avoid identical RNG streams across workers. The pool
+    # supplies a unique offset per design; legacy calls derive it from the batch
+    # range and GPU ID.
     base_seed = getattr(cfg.inference, "seed", None) if hasattr(cfg, "inference") else None
-    if base_seed is not None:
-        worker_offset = int(batch_range[0])
-        if device.type == "cuda":
-            worker_offset += int(gpu_id) * 1000
-        cfg.inference.seed = int(base_seed) + worker_offset
-        print(f"[{device_label}] Seed override: base={base_seed}, offset={worker_offset}, worker_seed={cfg.inference.seed}")
+    worker_seed = configure_sampling_seed(
+        cfg, device.type, gpu_id if device.type == "cuda" else None,
+        batch_range, pool_seed_offset=pool_seed_offset,
+    )
+    if worker_seed is not None:
+        offset = int(worker_seed) - int(base_seed) if base_seed is not None else int(worker_seed)
+        print(f"[{device_label}] Seed override: base={base_seed}, offset={offset}, worker_seed={worker_seed}")
     
     # 解析相对路径：将相对于配置文件所在目录的路径转换为绝对路径
     config_dir = os.path.dirname(os.path.abspath(cfg_path))
     project_root = find_project_root()
     resolve_config_paths(cfg, config_dir, project_root=project_root)
+
+    if cfg.design_config.get("motif_variants") is not None:
+        from BondFlow.motif_mixture import run_motif_mixture
+
+        if batch_range[0] < batch_range[1]:
+            return run_motif_mixture(
+                cfg, device_str, num_designs, batch_range, output_index_offset,
+                model_cache, run_sampling_worker, plan_seed=base_seed,
+            )
+        return
     
     # 如果存在 model_config_path，加载并解析其中的 ckpt_path
     # 注意：如果主配置文件中已经有 ckpt_path，resolve_config_paths 已经解析过了
@@ -219,7 +252,20 @@ def run_sampling_worker(device_str, cfg_path, num_designs, num_cycle, num_timest
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     
-    sampler = Sampler(cfg, device=device)
+    profiler = profiler if profiler is not None else StageTimings(
+        device=device, enabled=bool(getattr(cfg.inference, 'profile_stages', False)))
+    initialization_started = profiler.start()
+    model_load_before = profiler.seconds.get('model_load_seconds', 0.0)
+    sampler = Sampler(cfg, device=device, model_cache=model_cache, profiler=profiler)
+    # Model construction is reported separately. Keep sampler_init_seconds as
+    # the remaining setup cost so stage totals do not double-count loading.
+    sampler_init_elapsed = profiler.stop('sampler_init_seconds', initialization_started)
+    model_load_elapsed = profiler.seconds.get('model_load_seconds', 0.0) - model_load_before
+    if sampler_init_elapsed is not None and model_load_elapsed:
+        profiler.seconds['sampler_init_seconds'] = max(
+            0.0, sampler_init_elapsed - model_load_elapsed)
+    target_started = profiler.start()
+    debug_tensors = bool(getattr(cfg.inference, 'debug_tensors', False))
     
     start_batch, end_batch = batch_range
     num_batches_this_gpu = end_batch - start_batch
@@ -264,37 +310,38 @@ def run_sampling_worker(device_str, cfg_path, num_designs, num_cycle, num_timest
         pdb_seq_full = [getattr(target, "pdb_seq_full", None)] * num_designs
         pdb_idx_full = [getattr(target, "pdb_idx_full", None)] * num_designs
         origin_pdb_idx = [target.full_origin_pdb_idx] * num_designs
-        # INSERT_YOUR_CODE
-        print("Target成员变量名：", list(vars(target).keys()))
-        print("length:",L)
-        print("str_mask:",str_mask)
-        print("res_mask:",res_mask)
-        print("seq_mask:",seq_mask)
-        print("head_mask:",head_mask)
-        print("tail_mask:",tail_mask)
-        print("seq_full:",target.full_seq)
-        torch.set_printoptions(profile="full")
-        print("bond_mask:",bond_mask[0])
-        torch.set_printoptions(profile="default") # rese
+        if debug_tensors:
+            # INSERT_YOUR_CODE
+            print("Target成员变量名：", list(vars(target).keys()))
+            print("length:",L)
+            print("str_mask:",str_mask)
+            print("res_mask:",res_mask)
+            print("seq_mask:",seq_mask)
+            print("head_mask:",head_mask)
+            print("tail_mask:",tail_mask)
+            print("seq_full:",target.full_seq)
+            torch.set_printoptions(profile="full")
+            print("bond_mask:",bond_mask[0])
+            torch.set_printoptions(profile="default") # rese
             
-        print("bond_mask:",bond_mask[0,0,16],bond_mask[0,16,0])
-        print("rf_idx:",rf_idx)
-        print("pdb_idx:",pdb_idx)
-        print("full_bond_matrix",target.full_bond_matrix)
-        print("N_C_anchor",torch.where(N_C_anchor))
-        print("origin_pdb_idx",origin_pdb_idx[0])
-        print("pdb_core_id",pdb_core_id[0])
-        print("pdb_idx_full",pdb_idx_full[0])
-        print("pdb_seq_full",pdb_seq_full[0])
+            print("rf_idx:",rf_idx)
+            print("pdb_idx:",pdb_idx)
+            print("full_bond_matrix",target.full_bond_matrix)
+            print("N_C_anchor",torch.where(N_C_anchor))
+            print("origin_pdb_idx",origin_pdb_idx[0])
+            print("pdb_core_id",pdb_core_id[0])
+            print("pdb_idx_full",pdb_idx_full[0])
+            print("pdb_seq_full",pdb_seq_full[0])
         # 准备目标数据用于 partial diffusion
         xyz_target = target.full_xyz[None, :, :3, :].to(device)
         seq_target = target.full_seq[None, :].to(device)
         ss_target = target.full_bond_matrix[None, :, :].to(device)
         
+        profiler.stop('target_preprocess_seconds', target_started)
         print(f"[{device_label}] Processing {num_batches_this_gpu} batches (total: {num_batches_this_gpu * num_designs} designs)")
         for local_batch_i in range(num_batches_this_gpu):
             global_batch_i = start_batch + local_batch_i
-            start_index = global_batch_i * num_designs
+            start_index = output_index_offset + global_batch_i * num_designs
             print(f"[{device_label}] Batch {global_batch_i}/{num_cycle-1}, start_index={start_index}")
             
             sampler.sample_from_partial(
@@ -340,102 +387,113 @@ def run_sampling_worker(device_str, cfg_path, num_designs, num_cycle, num_timest
             else:
                 pdb_parsed = {"pdb_id": "prior", "chains": [], "pdb_idx": []}
 
-            target = iu.Target(cfg.design_config, pdb_parsed, nc_pos_prob=0.0, inference=True)
+            if report_motif_positions and cfg.inference.get("diverse_linkers", False):
+                import random
+                from BondFlow.motif_mixture import layout_targets
 
-            L = target.full_seq.shape[0]
-            rf_idx = target.full_rf_idx[None, :].to(device)
-            pdb_idx = [target.full_pdb_idx]
-            res_mask = torch.ones(L, dtype=torch.bool, device=device)[None, :]
-            str_mask = target.full_mask_str[None, :].to(device)
-            seq_mask = target.full_mask_seq[None, :].to(device)
-            bond_mask = target.full_bond_mask[None, :, :].to(device)
-            head_mask = target.full_head_mask[None, :].to(device)
-            tail_mask = target.full_tail_mask[None, :].to(device)
-            N_C_anchor = target.full_N_C_anchor[None, :, :, :].to(device)
-            chain_ids = target.full_chain_ids[None, :].to(device)
-            hotspots = target.full_hotspot[None, :].to(device)
-
-            seq_init = target.full_seq[None, :].to(device)
-            ss_init = target.full_bond_matrix[None, :, :].to(device)
-            xyz_init = target.full_xyz[None, :, :3, :].to(device)
-
-            if pdb_parsed and "pdb_id" in pdb_parsed:
-                pdb_core_id = [pdb_parsed["pdb_id"]] * num_designs
+                targets = layout_targets(cfg.design_config, pdb_parsed, num_designs, random.Random(worker_seed))
             else:
-                pdb_core_id = ["prior"] * num_designs
+                target = iu.Target(cfg.design_config, pdb_parsed, nc_pos_prob=0.0, inference=True)
+                targets = [target] * num_designs
 
+            if report_motif_positions:
+                from BondFlow.motif_mixture import motif_positions
+
+                profiler.metadata["motif_positions"] = [motif_positions(t) for t in targets]
+
+            def stack_field(name):
+                return torch.stack([getattr(t, name) for t in targets]).to(device)
+
+            L = targets[0].full_seq.shape[0]
+            rf_idx = stack_field("full_rf_idx")
+            pdb_idx = [t.full_pdb_idx for t in targets]
+            res_mask = torch.ones((num_designs, L), dtype=torch.bool, device=device)
+            str_mask = stack_field("full_mask_str")
+            seq_mask = stack_field("full_mask_seq")
+            bond_mask = stack_field("full_bond_mask")
+            head_mask = stack_field("full_head_mask")
+            tail_mask = stack_field("full_tail_mask")
+            N_C_anchor = stack_field("full_N_C_anchor")
+            chain_ids = stack_field("full_chain_ids")
+            hotspots = stack_field("full_hotspot")
+            seq_init = stack_field("full_seq")
+            ss_init = stack_field("full_bond_matrix")
+            xyz_init = stack_field("full_xyz")[:, :, :3, :]
+
+            pdb_core_id = [pdb_parsed.get("pdb_id", "prior")] * num_designs
             if not getattr(cfg.design_config, "input_pdb", None):
-                origin_pdb_idx = [target.full_pdb_idx] * num_designs
-                pdb_idx_full = [target.full_pdb_idx] * num_designs
-                pdb_seq_full = [target.full_seq.detach().cpu()] * num_designs
+                origin_pdb_idx = pdb_idx
+                pdb_idx_full = pdb_idx
+                pdb_seq_full = [t.full_seq.detach().cpu() for t in targets]
             else:
-                origin_pdb_idx = [target.full_origin_pdb_idx] * num_designs
-                seq_full = getattr(target, "pdb_seq_full", None)
-                idx_full = getattr(target, "pdb_idx_full", None)
-                pdb_seq_full = [seq_full] * num_designs
-                pdb_idx_full = [idx_full] * num_designs
-            print("rf_idx",rf_idx)
-            print("pdb_idx",pdb_idx)
-            print("res_mask",res_mask)
-            print("str_mask",str_mask)
-            print("seq_mask",seq_mask)
-            print("head_mask",head_mask)
-            print("tail_mask",tail_mask)
-            # 打印完整的 bond_mask 和 ss_init
-            torch.set_printoptions(profile="full")
-            print("bond_mask", bond_mask[0])
-            print("ss_init", ss_init[0])
-            torch.set_printoptions(profile="default") # reset
-            print("seq_init",seq_init)
-            print("N_C_anchor",N_C_anchor)
-            print("chain_ids",chain_ids)
-            print("origin_pdb_idx",origin_pdb_idx[0])
-            print("pdb_seq_full",pdb_seq_full[0])
-            print("pdb_idx_full",pdb_idx_full[0])
-            print("pdb_core_id",pdb_core_id)
-            print("hotspots",hotspots)
+                origin_pdb_idx = [t.full_origin_pdb_idx for t in targets]
+                pdb_seq_full = [t.pdb_seq_full for t in targets]
+                pdb_idx_full = [t.pdb_idx_full for t in targets]
+            if debug_tensors:
+                print("rf_idx",rf_idx)
+                print("pdb_idx",pdb_idx)
+                print("res_mask",res_mask)
+                print("str_mask",str_mask)
+                print("seq_mask",seq_mask)
+                print("head_mask",head_mask)
+                print("tail_mask",tail_mask)
+                # 打印完整的 bond_mask 和 ss_init
+                torch.set_printoptions(profile="full")
+                print("bond_mask", bond_mask[0])
+                print("ss_init", ss_init[0])
+                torch.set_printoptions(profile="default") # reset
+                print("seq_init",seq_init)
+                print("N_C_anchor",N_C_anchor)
+                print("chain_ids",chain_ids)
+                print("origin_pdb_idx",origin_pdb_idx[0])
+                print("pdb_seq_full",pdb_seq_full[0])
+                print("pdb_idx_full",pdb_idx_full[0])
+                print("pdb_core_id",pdb_core_id)
+                print("hotspots",hotspots)
+            profiler.stop('target_preprocess_seconds', target_started)
             total = num_cycle * num_designs
             print(f"Running prior sampling in {num_cycle} batches x {num_designs} designs = {total} total")
             print(f"[{device_label}] Processing {num_batches_this_gpu} batches (total: {num_batches_this_gpu * num_designs} designs)")
             for local_batch_i in range(num_batches_this_gpu):
                 global_batch_i = start_batch + local_batch_i
-                start_index = global_batch_i * num_designs
+                start_index = output_index_offset + global_batch_i * num_designs
                 print(f"[{device_label}] Batch {global_batch_i}/{num_cycle-1}, start_index={start_index}")
                 
                 sampler.sample_from_prior(
                     num_batch=num_designs,
                     num_res=L,
                     num_timesteps=num_timesteps,
-                    rf_idx=rf_idx.repeat(num_designs, 1),
-                    pdb_idx=pdb_idx * num_designs,
-                    res_mask=res_mask.repeat(num_designs, 1),
-                    str_mask=str_mask.repeat(num_designs, 1),
-                    seq_mask=seq_mask.repeat(num_designs, 1),
-                    bond_mask=bond_mask.repeat(num_designs, 1, 1),
-                    seq_init=seq_init.repeat(num_designs, 1),
-                    ss_init=ss_init.repeat(num_designs, 1, 1),
-                    xyz_init=xyz_init.repeat(num_designs, 1, 1, 1),
-                    head_mask=head_mask.repeat(num_designs, 1),
-                    tail_mask=tail_mask.repeat(num_designs, 1),
-                    N_C_anchor=N_C_anchor.repeat(num_designs, 1, 1, 1),
+                    rf_idx=rf_idx,
+                    pdb_idx=pdb_idx,
+                    res_mask=res_mask,
+                    str_mask=str_mask,
+                    seq_mask=seq_mask,
+                    bond_mask=bond_mask,
+                    seq_init=seq_init,
+                    ss_init=ss_init,
+                    xyz_init=xyz_init,
+                    head_mask=head_mask,
+                    tail_mask=tail_mask,
+                    N_C_anchor=N_C_anchor,
                     record_trajectory=False,
                     out_pdb_dir=out_dir,
-                    chain_ids=chain_ids.repeat(num_designs, 1),
+                    chain_ids=chain_ids,
                     origin_pdb_idx=origin_pdb_idx,
                     pdb_seq_full=pdb_seq_full,
                     pdb_idx_full=pdb_idx_full,
                     pdb_core_id=pdb_core_id,
-                    hotspots=hotspots.repeat(num_designs, 1),
+                    hotspots=hotspots,
                     start_index=int(start_index),
                     pdb_parsed=pdb_parsed if getattr(cfg.design_config, 'input_pdb', None) else None,  # 传递原始PDB数据，用于写入完整链
                 )
         else:
+            profiler.stop('target_preprocess_seconds', target_started)
             # Legacy pure-prior mode
             assert cfg.design_config.length is not None, "design_config.length must be set in YAML"
             print(f"[{device_label}] Processing {num_batches_this_gpu} batches (total: {num_batches_this_gpu * num_designs} designs)")
             for local_batch_i in range(num_batches_this_gpu):
                 global_batch_i = start_batch + local_batch_i
-                start_index = global_batch_i * num_designs
+                start_index = output_index_offset + global_batch_i * num_designs
                 print(f"[{device_label}] Batch {global_batch_i}/{num_cycle-1}, start_index={start_index}")
                 
                 sampler.sample_from_prior(
@@ -447,12 +505,18 @@ def run_sampling_worker(device_str, cfg_path, num_designs, num_cycle, num_timest
                     start_index=int(start_index),
                 )
     
+    # Drop diagnostic references to task tensors; cached model parameters survive.
+    for model in (sampler.model, getattr(sampler, 'sidechain_model', None)):
+        if model is not None and hasattr(model, 'last_input_feats'):
+            model.last_input_feats = None
     print(f"[{device_label}] Finished all batches")
+    return {'stages': dict(profiler.seconds), **profiler.metadata}
 
 def main():
     parser = argparse.ArgumentParser(description="Cyclize a segment using only YAML configuration")
     parser.add_argument("--cfg", default="./config/cyclize.yaml", help="Config yaml path")
     parser.add_argument("--device", default="auto", help="Device selection: 'auto', 'cpu', 'cuda', 'cuda:0', or multiple GPUs like 'cuda:0,cuda:1,cuda:2'")
+    parser.add_argument("--dry-run", action="store_true", help="Validate motif variants and print a sampling plan")
     args = parser.parse_args()
 
     cfg = OmegaConf.load(args.cfg)
@@ -461,6 +525,14 @@ def main():
     config_dir = os.path.dirname(os.path.abspath(args.cfg))
     project_root = find_project_root()
     resolve_config_paths(cfg, config_dir, project_root=project_root)
+
+    if args.dry_run:
+        if cfg.design_config.get("motif_variants") is None:
+            parser.error("--dry-run requires design_config.motif_variants")
+        from BondFlow.motif_mixture import check_motif_plan
+
+        check_motif_plan(cfg)
+        return
     
     num_designs = int(getattr(cfg.inference, 'num_designs', 1)) if hasattr(cfg, 'inference') else 1
     num_cycle = cfg.inference.num_cycle
@@ -579,6 +651,8 @@ def main():
         # Wait for all processes to complete
         for p in processes:
             p.join()
+        if any(p.exitcode != 0 for p in processes):
+            raise RuntimeError("One or more GPU sampling workers failed")
         
         print("All GPU processes completed")
     else:

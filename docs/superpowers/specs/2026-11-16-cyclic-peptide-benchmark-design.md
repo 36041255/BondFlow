@@ -62,7 +62,7 @@ models:
   apcyc:
     root: external/APCyc
     env: APCyc
-    bundle: external/models/apcyc-legacy-vocab.pt
+    bundle: external/APCyc/weights/apcyc-base.pt
   cp_composer:
     root: external/CP-Composer
     env: CPComposer

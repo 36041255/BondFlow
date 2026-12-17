@@ -18,14 +18,19 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
 from Bio import PDB
 from Bio.PDB import NeighborSearch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[4]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from BondFlow.experiment.model_eval.benchmark_gpu_pool import run_gpu_pool
 
 
 @dataclass(frozen=True)
@@ -531,19 +536,16 @@ def main() -> None:
     }
 
     all_rows: List[Dict[str, str]] = []
-    if max_parallel == 1:
-        for case_index, case in enumerate(cases):
-            gpu_id = gpu_ids[case_index % len(gpu_ids)]
-            all_rows.extend(_run_single_case(case, case_index, gpu_id, cfg))
-    else:
-        future_to_case: Dict = {}
-        with ProcessPoolExecutor(max_workers=max_parallel) as executor:
-            for case_index, case in enumerate(cases):
-                gpu_id = gpu_ids[case_index % len(gpu_ids)]
-                future = executor.submit(_run_single_case, case, case_index, gpu_id, cfg)
-                future_to_case[future] = case.pdb_id
-            for future in as_completed(future_to_case):
-                all_rows.extend(future.result())
+    selected_gpus = gpu_ids[:max_parallel]
+
+    def run_case(job, gpu_id):
+        case_index, case = job
+        return _run_single_case(case, case_index, gpu_id, cfg)
+
+    for outcome in run_gpu_pool(list(enumerate(cases)), selected_gpus, run_case):
+        if outcome.error:
+            raise outcome.error
+        all_rows.extend(outcome.result)
 
     all_rows.sort(key=lambda row: (row.get("pdb_id", ""), row.get("design_index", ""), row.get("seed", "")))
     _write_design_summary(out_root, all_rows)

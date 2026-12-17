@@ -1,0 +1,107 @@
+schema_version: 1
+shared_root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}
+conda_envs_root: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}
+run:
+  datasets:
+  - highfold_cycpep
+  models:
+  - bondflow
+  stages:
+  - generate
+  - evaluate
+  - aggregate
+  output_root: outputs/cyclic_benchmark_bondflow_unguided
+datasets:
+  highfold_cycpep:
+    benchmark_dir: /data/public/BondFlow/Highfold_cycpep_benchmark/clean_pdbs
+models:
+  bondflow:
+    env: BondFlow
+    num_designs: 1
+    template_cfg: BondFlow/config/Keap1_cyc_design.yaml
+    guidance_mode: none
+    num_cycle: 10
+    inference_step: 200
+    sidechain_refine_steps: 50
+    design_subdir: post_refine
+metrics:
+  existing:
+  - tm
+  - bond
+  - composition
+  energy:
+    relax: true
+  novelty:
+    binary: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/BondFlow/bin/foldseek
+    pdb_db: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/foldseek/pdb_2022_09_28/pdb
+    database_name: PDB
+    database_version: PDB 2022-09-28
+    threads: 4
+    sensitivity: 7.5
+    max_seqs: 1000
+    evalue: 10
+    alignment_type: 2
+    tmscore_threshold: 0.0
+    ignore_same_id: true
+  complex_novelty:
+    binary: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/BondFlow/bin/foldseek
+    pdb_db: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/foldseek/pdb_2022_09_28/pdb
+    database_name: PDB
+    database_version: PDB 2022-09-28
+    threads: 4
+    sensitivity: 7.5
+    max_seqs: 1000
+    evalue: 10
+    alignment_type: 2
+    tmscore_threshold: 0.0
+    ignore_same_id: true
+  peptide_reference:
+    manifest: /data/xjt/BondFlow/peptide_fromPDB_20261202/manifest.jsonl
+    structures_root: /data/xjt/BondFlow/peptide_fromPDB_20261202/structures
+    binary: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/BondFlow/bin/foldseek
+    coverage_thresholds:
+    - 0.5
+    - 0.6
+    - 0.7
+    topology_thresholds:
+    - 0.1
+    - 0.2
+    - 0.3
+    deduplicate: sequence_topology
+    exclude_same_pdb_id: true
+    topology_weights:
+      length: 0.2
+      geometry: 0.45
+      bond_type: 0.25
+      bond_role: 0.1
+  self_consistency:
+    root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/HighFold4
+    python: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/HighFold4/bin/python
+    model_dir: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/models/alphafold3
+    num_recycles: 10
+    num_diffusion_samples: 5
+    seed: 0
+    timeout_seconds: 3600
+  complex_self_consistency: false
+evaluation:
+  env: BondFlow
+  python: ${BONDFLOW_ANALYSIS_PYTHON:-/home/xjt/.conda/envs/analysis/bin/python}
+  usalign_path: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/analysis/bin/USalign
+  link_csv: BondFlow/config/link.csv
+resources:
+  gpus:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  cpu_workers: 96
+setup:
+  foldseek_structure_dir: /data/public/af3_database/mmcif_files
+  highfold4:
+    clone_env: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/af3
+    base_source: /home/public/alphafold3
+    ccd_source: /home/public/alphafold3/src/alphafold3/constants/converters

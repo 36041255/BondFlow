@@ -9,6 +9,7 @@ inference:
   output_prefix: /home/fit/lulei/WORK/xjt/Protein_design/BondFlow/BondFlow/experiment/cyclize/MDM2/condition_knottin/
   write_trajectory: False
   inference_step: 200
+  sidechain_refine_steps: 50
   seed: null
 
 design_config:

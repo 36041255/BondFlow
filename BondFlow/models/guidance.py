@@ -602,6 +602,7 @@ class SoftBondCountGuidance(Guidance):
         self.power_sum_beta = float(getattr(cfg, "power_sum_beta", 0.0)) if cfg is not None else 0.0
         # 熵正则化权重：鼓励概率值接近 0 或 1（二值化）
         self.entropy_weight = float(getattr(cfg, "entropy_weight", 0.0)) if cfg is not None else 0.0
+        self.debug = bool(getattr(cfg, "debug", False)) if cfg is not None else False
 
         # eta -> weight
         self.weight = float(getattr(cfg, "weight",)) if cfg is not None else 0.1
@@ -975,7 +976,6 @@ class SoftBondCountGuidance(Guidance):
                 # 公共：熵正则化与统计（exact_n 和 at_least_n 逻辑一致）
                 # 创建 mask：与计算 C 时保持一致，排除对角线，可选的 bond_mask 过滤
                 eye_bool = torch.eye(L, device=device, dtype=torch.bool).unsqueeze(0).expand(B, -1, -1)
-                valid_mask_stats = (~eye_bool)
                 valid_mask_entropy = (~eye_bool)
                 if bond_mask is not None:
                     valid_mask_entropy = valid_mask_entropy & bond_mask.bool()
@@ -984,71 +984,52 @@ class SoftBondCountGuidance(Guidance):
                 entropy_stats = None
                 if self.entropy_weight > 0:
                     entropy_reg = _compute_entropy_regularization(P_off, mask=valid_mask_entropy, eps=self.eps)
-                    print("entropy_reg: ", entropy_reg.item())
                     energy = energy + self.entropy_weight * entropy_reg
 
-                    # 统计不接近 0 或 1 的元素（全局统计，与 C 计算一致）
-                    P_masked = P_off * valid_mask_stats.float()  # [B, L, L]
-                    not_binary_mask = (P_masked > 0.1) & (P_masked < 0.9)  # [B, L, L]
-                    n_not_binary = not_binary_mask.float().sum(dim=(1, 2))  # [B]
-                    near_zero_mask = (P_masked <= 0.1) & valid_mask_stats  # [B, L, L]
-                    n_near_zero = near_zero_mask.float().sum(dim=(1, 2))  # [B]
-                    near_one_mask = (P_masked >= 0.9) & valid_mask_stats  # [B, L, L]
-                    n_near_one = near_one_mask.float().sum(dim=(1, 2))  # [B]
-                    mid_range_mask = (P_masked > 0.2) & (P_masked < 0.8) & valid_mask_stats  # [B, L, L]
-                    n_mid_range = mid_range_mask.float().sum(dim=(1, 2))  # [B]
-                    significant_mask = (P_masked > 0.01) & valid_mask_stats  # [B, L, L]
-                    n_significant = significant_mask.float().sum(dim=(1, 2))  # [B]
-                    significant_probs = P_masked[significant_mask.bool()] if significant_mask.any() else P_masked.new_tensor([])
-                    if significant_probs.numel() > 0:
-                        significant_mean = significant_probs.mean().item()
-                        significant_sum = significant_probs.sum().item() / B  # 每个 batch 的平均和
-                    else:
-                        significant_mean = 0.0
-                        significant_sum = 0.0
-
+                if self.debug:
+                    valid_mask_stats = ~eye_bool
+                    P_masked = P_off * valid_mask_stats.float()
+                    not_binary = ((P_masked > 0.1) & (P_masked < 0.9)).float().sum(dim=(1, 2))
+                    near_zero = ((P_masked <= 0.1) & valid_mask_stats).float().sum(dim=(1, 2))
+                    near_one = ((P_masked >= 0.9) & valid_mask_stats).float().sum(dim=(1, 2))
+                    mid_range = ((P_masked > 0.2) & (P_masked < 0.8) & valid_mask_stats).float().sum(dim=(1, 2))
+                    significant_mask = (P_masked > 0.01) & valid_mask_stats
+                    significant_probs = P_masked[significant_mask]
                     entropy_stats = {
-                        'n_not_binary': n_not_binary.mean().item(),
-                        'n_near_zero': n_near_zero.mean().item(),
-                        'n_near_one': n_near_one.mean().item(),
-                        'n_mid_range': n_mid_range.mean().item(),
-                        'n_significant': n_significant.mean().item(),
-                        'significant_mean': significant_mean,
-                        'significant_sum': significant_sum,
+                        'n_not_binary': not_binary.mean().item(),
+                        'n_near_zero': near_zero.mean().item(),
+                        'n_near_one': near_one.mean().item(),
+                        'n_mid_range': mid_range.mean().item(),
+                        'n_significant': significant_mask.float().sum(dim=(1, 2)).mean().item(),
+                        'significant_mean': significant_probs.mean().item() if significant_probs.numel() else 0.0,
+                        'significant_sum': significant_probs.sum().item() / B if significant_probs.numel() else 0.0,
                     }
-
-                # 打印 loss 信息
-                C_mean = C.mean().item()
-                C_std = C.std().item() if B > 1 else 0.0
-                if self.top_k_soft > 0:
-                    count_method = f"topk(k={self.top_k_soft})"
-                elif self.power_sum_beta > 1.0:
-                    count_method = f"power_sum(beta={self.power_sum_beta:.2f})"
-                else:
-                    count_method = "sum"
-                if self.entropy_weight > 0 and entropy_reg is not None:
-                    entropy_info = f", entropy_reg={entropy_reg.item():.6f}"
-                    if entropy_stats is not None:
-                        entropy_info += f" [not_binary(0.1-0.9):{entropy_stats['n_not_binary']:.1f}, near_zero(<0.1):{entropy_stats['n_near_zero']:.1f}, near_one(>0.9):{entropy_stats['n_near_one']:.1f}, mid_range(0.2-0.8):{entropy_stats['n_mid_range']:.1f}]"
-                        entropy_info += f" | significant(>0.01): n={entropy_stats['n_significant']:.1f}, mean={entropy_stats['significant_mean']:.3f}, sum={entropy_stats['significant_sum']:.3f}"
-                else:
+                    C_mean = C.mean().item()
+                    C_std = C.std().item() if B > 1 else 0.0
+                    count_method = (f"topk(k={self.top_k_soft})" if self.top_k_soft > 0 else
+                                    f"power_sum(beta={self.power_sum_beta:.2f})" if self.power_sum_beta > 1.0 else "sum")
                     entropy_info = ""
-                if self.mode == "exact_n":
-                    print(f"[SoftBondCountGuidance exact_N] count_method={count_method}, C_mean={C_mean:.4f}, C_std={C_std:.4f}, target_N={self.target_N:.4f}, energy={energy.item():.6f}{entropy_info}")
-                elif self.mode == "at_least_n":
-                    diff_mean = diff.mean().item()
-                    print(f"[SoftBondCountGuidance at_least_N] count_method={count_method}, C_mean={C_mean:.4f}, C_std={C_std:.4f}, target_N={self.target_N:.4f}, diff_mean={diff_mean:.4f}, energy={energy.item():.6f}{entropy_info}")
-                else:
-                    print(f"[SoftBondCountGuidance one_of_N] count_method={count_method}, C_mean={C_mean:.4f}, C_std={C_std:.4f}, allowed_N={list(self.allowed_N)}, energy={energy.item():.6f}{entropy_info}")
+                    if entropy_reg is not None:
+                        entropy_info = (f", entropy_reg={entropy_reg.item():.6f} "
+                                        f"[not_binary:{entropy_stats['n_not_binary']:.1f}, "
+                                        f"near_zero:{entropy_stats['n_near_zero']:.1f}, "
+                                        f"near_one:{entropy_stats['n_near_one']:.1f}, "
+                                        f"mid_range:{entropy_stats['n_mid_range']:.1f}, "
+                                        f"significant:{entropy_stats['n_significant']:.1f}]")
+                    mode_info = (f"target_N={self.target_N:.4f}" if self.mode != "one_of_n" else
+                                 f"allowed_N={list(self.allowed_N)}")
+                    print(f"[SoftBondCountGuidance {self.mode}] count_method={count_method}, "
+                          f"C_mean={C_mean:.4f}, C_std={C_std:.4f}, {mode_info}, "
+                          f"energy={energy.item():.6f}{entropy_info}")
 
                 # 3. 对 ss_logits 求导
-                if torch.isnan(energy).any():
+                if self.debug and torch.isnan(energy).any():
                     print("energy is nan")
                 grad_logits, = torch.autograd.grad(
                     energy, ss_logits, retain_graph=False, create_graph=False
                 )
                 # 判断 grad_logits 是否全为 0
-                if torch.all(grad_logits == 0):
+                if self.debug and torch.all(grad_logits == 0):
                     print("[SoftBondCountGuidance Debug] grad_logits is all zero.")
             # 4. 在切空间更新 ss_logits
             # 注意：如果 bond_mask 或 region_mask 存在，虽然 DSM 会处理前向的屏蔽，但更新 logits 时也可以
@@ -1066,7 +1047,7 @@ class SoftBondCountGuidance(Guidance):
             # 使用 weight_t 作为步长
             # 注意：这里的步长尺度可能需要根据 logits 的性质微调，但通常 weight_t 即可。
             # 检查 grad_logits 是否包含 NaN
-            if torch.isnan(grad_logits).any():
+            if self.debug and torch.isnan(grad_logits).any():
                 print("[SoftBondCountGuidance Debug] grad_logits contains NaN!")
             ss_logits = ss_logits - weight_t * grad_logits
 

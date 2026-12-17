@@ -1153,7 +1153,7 @@ class Target:
             #
             # Strategy:
             # - Determine chain order by first appearance in full_origin_pdb_idx (contig order).
-            # - For real PDB chains: keep the *full* chain block from the input structure for PLM context.
+            # - Restore full receptor chains, preserving the contig order for designed chains.
             # - For pseudo New_ chains (symbols like ?, !, @, ...): create a block of their pseudo origins
             #   in order of appearance, and assign MASK(20) tokens as placeholders.
 
@@ -1187,118 +1187,24 @@ class Target:
                 if ch not in contig_chain_order:
                     contig_chain_order.append(ch)
 
-            # Helper: collect pseudo origins for a given chain id in appearance order (dedup).
-            # "Pseudo" here means: origin tuple not present in the input structure's pdb_idx.
-            def _pseudo_origins_for_chain(ch: str):
-                out = []
-                seen = set()
-                for o in self.full_origin_pdb_idx:
-                    if not o or o == ("?", "-1"):
-                        continue
-                    if o[0] != ch:
-                        continue
-                    if o in origin_to_token:
-                        continue
-                    if o in seen:
-                        continue
-                    seen.add(o)
-                    out.append(o)
-                return out
-
-            # Helper: split pseudo origins into prefix/suffix relative to the first/last
-            # *real* origin seen in contig order (full_origin_pdb_idx order).
-            # This enables treating `[New_, Chain_A, New_]` as a single chain "A" for PLM,
-            # by placing pseudo New_ residues before/after the full real-chain context block.
-            def _split_pseudo_by_real_extent(ch: str, pseudo_list: list):
-                if not pseudo_list:
-                    return [], []
-                real_positions = []
-                for idx, o in enumerate(self.full_origin_pdb_idx):
-                    if not o or o == ("?", "-1"):
-                        continue
-                    if o[0] != ch:
-                        continue
-                    if o in origin_to_token:
-                        real_positions.append(idx)
-                if not real_positions:
-                    # No real residues for this chain in the contigs -> treat all as a single pseudo block.
-                    return pseudo_list, []
-                first_real = min(real_positions)
-                last_real = max(real_positions)
-                prefix = []
-                suffix = []
-                # Build an index map for quick lookup of contig-order position of each pseudo origin.
-                pos_map = {}
-                for idx, o in enumerate(self.full_origin_pdb_idx):
-                    if not o or o == ("?", "-1"):
-                        continue
-                    if o[0] != ch:
-                        continue
-                    if o in origin_to_token:
-                        continue
-                    # only record first occurrence; order is preserved by iterating pseudo_list later
-                    if o not in pos_map:
-                        pos_map[o] = idx
-                for o in pseudo_list:
-                    pos = pos_map.get(o, None)
-                    if pos is None:
-                        suffix.append(o)
-                    elif pos < first_real:
-                        prefix.append(o)
-                    elif pos > last_real:
-                        suffix.append(o)
-                    else:
-                        # Pseudo residues interleaved within real extents are ambiguous;
-                        # place them at suffix so they are still included in PLM input.
-                        suffix.append(o)
-                return prefix, suffix
+            # Keep grafts in the sampled order, including internal New_ linkers.
+            # Virtual terminal clones share origins with their body residues.
+            body_by_chain = {ch: [] for ch in contig_chain_order}
+            virtual = (self.full_head_mask | self.full_tail_mask).tolist()
+            for origin, is_virtual in zip(self.full_origin_pdb_idx, virtual):
+                if not is_virtual and origin and origin != ("?", "-1"):
+                    body_by_chain[origin[0]].append(origin)
 
             new_idx_full = []
             new_seq_full = []
-
-            # [ADD] 辅助：创建一个集合，包含所有在 contigs 中明确请求的原始残基
-            # 这样我们可以区分“用户想要的固定残基”和“自动补全的背景残基”
-            requested_origins = set(self.full_origin_pdb_idx)
-
-            # [ADD] 辅助：判断某条链是否包含 New_ 元素（即是否为设计链）
-            # 我们检查该链是否有对应的 pseudo origins
-            chain_has_new = {}
-            for ch in contig_chain_order:
-                 chain_has_new[ch] = len(_pseudo_origins_for_chain(ch)) > 0
-
-            for ch in contig_chain_order:
-                pseudo_list = _pseudo_origins_for_chain(ch)
-                if ch not in orig_chains:
-                    for o in pseudo_list:
-                        new_idx_full.append(o)
-                        new_seq_full.append(20)
-                    continue
-
-                if ch in orig_chains:
-                    pseudo_prefix, pseudo_suffix = _split_pseudo_by_real_extent(ch, pseudo_list)
-
-                    for o in pseudo_prefix:
-                        new_idx_full.append(o)
-                        new_seq_full.append(20)
-
-                    # [MODIFIED] 核心修复逻辑
-                    is_design_chain = chain_has_new.get(ch, False)
-
-                    for o in orig_idx_full:
-                        if o[0] != ch:
-                            continue
-                        
-                        # 如果这是一条设计链（含有New_），且当前原始残基 o 不在用户请求的 contigs 中
-                        # 那么这通常是多余的原始背景，应该过滤掉！
-                        if is_design_chain and (o not in requested_origins):
-                            continue
-                        
-                        new_idx_full.append(o)
-                        new_seq_full.append(origin_to_token.get(o, 20))
-
-                    for o in pseudo_suffix:
-                        new_idx_full.append(o)
-                        new_seq_full.append(20)
+            for ch, body in body_by_chain.items():
+                # Only receptor/context chains get their omitted residues back.
+                if any(origin not in origin_to_token for origin in body):
+                    block = body
+                else:
+                    block = [o for o in orig_idx_full if o[0] == ch]
+                new_idx_full.extend(block)
+                new_seq_full.extend(origin_to_token.get(o, 20) for o in block)
 
             # [MODIFIED] 获取 write_full_chains 配置
             wfc_config = self.design_conf.get('write_full_chains', False)

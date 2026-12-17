@@ -1,0 +1,128 @@
+# Backbone pilot for DR3 motif library A; the sampler predicts side-chain rotamers.
+model:
+  type: apm_backbone
+  sidechain_model_type: null
+  model_config_path: BondFlow/config/model.yaml
+
+inference:
+  num_designs: 1
+  num_cycle: 8
+  output_prefix: BondFlow/experiment/cyclize/TL1A/DR3_motif_A_backbone/
+  write_trajectory: false
+  inference_step: 200
+  seed: 42
+
+design_config:
+  use_partial_diffusion: false
+  input_pdb: BondFlow/experiment/cyclize/TL1A/fold_tl1a_dr3_3_model_0.cif
+  # Input A/B/C are TL1A and input D supplies the DR3 motif.
+  # Sampling chain A is the peptide and sampling chains B/C/D are TL1A.
+  contigs:
+    -
+      - "C:seq_FIX:str_DNV"
+      - "New_2-3"
+      - "D/57-D/57:seq_FIX:str_FIX"
+      - "New_2-3"
+      - "D/60-D/62:seq_FIX:str_FIX"
+      - "New_2-4"
+      - "C:seq_FIX:str_DNV"
+    - ["Chain_A:seq_FIX:str_FIX"]
+    - ["Chain_B:seq_FIX:str_FIX"]
+    - ["Chain_C:seq_FIX:str_FIX"]
+  # Total peptide length for this pilot. The linker ranges above allow 12–16 residues.
+  length: [14, -1, -1, -1]
+  partial_t: null
+  bond_condition:
+    - "A|A:0:FIX"
+    - "A/body_start-A/body_start|A/body_end-A/body_end:1:FIX"
+    - "A|B"
+    - "A|C"
+    - "A|D"
+    - "B|B"
+    - "B|C"
+    - "B|D"
+    - "C|C"
+    - "C|D"
+    - "D|D"
+    # The AF3 file has coordinates for these TL1A disulfides.
+    - "B/75-B/75|B/115-B/115:1:FIX"
+    - "C/75-C/75|C/115-C/115:1:FIX"
+    - "D/75-D/75|D/115-D/115:1:FIX"
+  hotspots: ["C/100", "C/101", "C/103"]
+  write_full_chains: false
+
+interpolant:
+  save_gt: false
+  min_t: 0.01
+  separate_t: false
+  provide_kappa: false
+  hierarchical_t: false
+  codesign_separate_t: true
+  codesign_forward_fold_prop: 0.25
+  codesign_inverse_fold_prop: 0.25
+  codesign_prop: -1.0
+  cache_dir: "./cache"
+  rots:
+    corrupt: true
+    train_schedule: linear
+    sample_schedule: exp
+    exp_rate: 10
+    eps: 0.0001
+    batch_ot: false
+  trans:
+    corrupt: true
+    batch_ot: true
+    train_schedule: linear
+    sample_schedule: linear
+    sample_temp: 1.0
+    vpsde_bmin: 0.1
+    vpsde_bmax: 20.0
+    potential: null
+    potential_t_scaling: false
+    rog:
+      weight: 10.0
+      cutoff: 5.0
+    eps: 0.0001
+  aatypes:
+    corrupt: true
+    schedule: linear
+    schedule_exp_rate: 10
+    temp: 0.1
+    noise: 20.0
+    do_purity: true
+    train_extra_mask: 0.0
+    interpolant_type: masking
+    eps: 0.0001
+  ss:
+    corrupt: True
+    train_schedule: 'linear'
+    sample_schedule: 'linear'
+    prior_mix_lambda: 0.0
+  sampling:
+    num_timesteps: ${inference.inference_step}
+    do_sde: false
+    self_condition: False
+  self_condition: 1.0
+  codesign_packing_prop: 0.5
+  codesign_partial_prop: 0.0
+  codesign_partial_ratio: -1
+  conditional_multimer_prop: 0.5
+  conditional_multimer_ratio: 0.5
+  torsions:
+    corrupt: true
+  sidechain_start_t: 0.8
+  refine_start_t: 0.8
+
+preprocess:
+  sigma_perturb: 0
+  rotation_perturb: False
+  link_config: BondFlow/config/link.csv
+  allatom_backend: apm
+
+guidance:
+  list:
+    - name: clash
+      link_csv_path: ${preprocess.link_config}
+      start_t: 0.5
+      weight: 0.1
+      n_steps: 2

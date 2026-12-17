@@ -1,0 +1,174 @@
+schema_version: 1
+shared_root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}
+conda_envs_root: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}
+run:
+  datasets:
+  - highfold_cycpep
+  models:
+  - bondflow
+  - apcyc
+  - cp_composer
+  - afcycdesign
+  - boltzgen
+  stages:
+  - evaluate
+  - aggregate
+  output_root: /home/xjt/BondFlow/outputs/cyclic_benchmark_10_per_target_reevaluated
+datasets:
+  highfold_cycpep:
+    benchmark_dir: /data/public/BondFlow/Highfold_cycpep_benchmark/clean_pdbs
+    design_roots:
+      bondflow:
+        manifest: /home/xjt/BondFlow/outputs/cyclic_benchmark_10_per_target/highfold_cycpep/bondflow/manifest.jsonl
+      apcyc:
+        manifest: /home/xjt/BondFlow/outputs/cyclic_benchmark_10_per_target/highfold_cycpep/apcyc/manifest.jsonl
+      cp_composer:
+        manifest: /home/xjt/BondFlow/outputs/cyclic_benchmark_10_per_target/highfold_cycpep/cp_composer/manifest.jsonl
+      afcycdesign:
+        manifest: /home/xjt/BondFlow/outputs/cyclic_benchmark_10_per_target/highfold_cycpep/afcycdesign/manifest.jsonl
+      boltzgen:
+        manifest: /home/xjt/BondFlow/outputs/cyclic_benchmark_10_per_target_reevaluated/highfold_cycpep/boltzgen/recovered_source.jsonl
+models:
+  bondflow:
+    env: BondFlow
+    num_designs: 1
+    template_cfg: BondFlow/config/Keap1_cyc_design.yaml
+    guidance_mode: file
+    guidance_file: BondFlow/config/guidance_bond.yaml
+    num_cycle: 10
+    inference_step: 200
+    sidechain_refine_steps: 50
+    design_subdir: post_refine
+  apcyc:
+    root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/APCyc
+    env: APCyc
+    mode: bundle
+    bundle: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/APCyc/weights/apcyc-base.pt
+    cpsea_root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/CPSea
+    relax_python: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/APCyc/bin/python
+    conda_envs_root: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}
+    num_designs: 10
+    seed: 2021
+  cp_composer:
+    root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/CP-Composer
+    python: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/CPComposer/bin/python
+    checkpoint: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/CP-Composer/checkpoints/version_325/checkpoint/epoch37_step85234.ckpt
+    conda_envs_root: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}
+    topology: head_tail
+    topology_plan:
+    - topology: head_tail
+      num_designs: 5
+    - topology: disulfide
+      num_designs: 5
+    num_designs: 10
+    seed: 2021
+    guidance_strength: 3
+    relax_iterations: 10000
+    relax_stiffness: 0.1
+  afcycdesign:
+    env: afdesign
+    num_designs: 10
+    af_params_dir: /data/public/AF2/params
+    colabdesign_root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/ColabDesign-main
+  rfdiffusion_mpnn:
+    num_designs: 10
+    rfdiff_repo: /home/public/RFdiffusion
+    ligandmpnn_repo: /home/public/LigandMPNN
+    rfdiff_env: rfdiff_env
+    mpnn_env: ligandmpnn_env
+    seed: 2026
+  diffpepbuilder:
+    env: diffpepbuilder
+    num_designs: 10
+    samples_per_design: 8
+    diffpepbuilder_root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/DiffPepBuilder
+    max_ss_bond: 2
+  boltzgen:
+    env: BoltzGen
+    python_version: '3.12'
+    binary: boltzgen
+    package: boltzgen
+    conda_binary: ${BONDFLOW_CONDA_EXE:-/home/miniconda3/miniconda3/bin/conda}
+    install_args:
+    - --index-url
+    - https://pypi.tuna.tsinghua.edu.cn/simple
+    - --retries
+    - '10'
+    - --timeout
+    - '120'
+    hf_endpoint: https://hf-mirror.com
+    disable_hf_xet: false
+    hf_xet_high_performance: true
+    cache_dir: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/boltzgen-cache
+    conda_envs_root: ${BONDFLOW_BOLTZGEN_CONDA_ROOT:-/home/miniconda3/miniconda3/envs}
+    download_models: true
+    topology: head_tail
+    topology_plan:
+    - topology: head_tail
+      num_designs: 4
+    - topology: disulfide
+      num_designs: 3
+    - topology: isopeptide
+      num_designs: 3
+    num_designs: 10
+    budget: 10
+    seed: 2021
+    binding_distance: 10.0
+metrics:
+  existing:
+  - tm
+  - bond
+  - composition
+  energy:
+    relax: true
+  novelty:
+    binary: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/BondFlow/bin/foldseek
+    pdb_db: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/foldseek/pdb_2022_09_28/pdb
+    database_name: PDB
+    database_version: PDB 2022-09-28
+    threads: 4
+    sensitivity: 7.5
+    max_seqs: 1000
+    evalue: 10
+    alignment_type: 2
+    tmscore_threshold: 0.0
+    ignore_same_id: true
+  complex_novelty:
+    binary: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/BondFlow/bin/foldseek
+    pdb_db: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/foldseek/pdb_2022_09_28/pdb
+    database_name: PDB
+    database_version: PDB 2022-09-28
+    threads: 4
+    sensitivity: 7.5
+    max_seqs: 1000
+    evalue: 10
+    alignment_type: 2
+    tmscore_threshold: 0.0
+    ignore_same_id: true
+  self_consistency:
+    root: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/HighFold4
+    python: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/HighFold4/bin/python
+    model_dir: ${BONDFLOW_SHARED_ROOT:-/home/public/BondFlow}/external/models/alphafold3
+    num_recycles: 10
+    num_diffusion_samples: 5
+    seed: 0
+    timeout_seconds: 3600
+  complex_self_consistency: false
+evaluation:
+  env: BondFlow
+  python: ${BONDFLOW_ANALYSIS_PYTHON:-/home/xjt/.conda/envs/analysis/bin/python}
+  usalign_path: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/analysis/bin/USalign
+  link_csv: BondFlow/config/link.csv
+resources:
+  gpus:
+  - 0
+  - 1
+  - 2
+  - 3
+  cpu_workers: 32
+setup:
+  foldseek_structure_dir: /data/public/af3_database/mmcif_files
+  highfold4:
+    clone_env: ${BONDFLOW_CONDA_ROOT:-/home/xjt/.conda/envs}/af3
+    base_source: /home/public/alphafold3
+    ccd_source: /home/public/alphafold3/src/alphafold3/constants/converters

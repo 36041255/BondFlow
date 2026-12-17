@@ -28,16 +28,22 @@ from BondFlow.models.allatom_wrapper import (
 from BondFlow.models.guidance import GuidanceManager, build_guidances
 from BondFlow.models.Loss import BondCoherenceLoss, OpenFoldClashLoss
 from torch.optim.lr_scheduler import CosineAnnealingLR
+from BondFlow.experiment.model_eval.performance import StageTimings
+import json
 SCRIPT_DIR=os.getcwd()
+DEFAULT_SIDECHAIN_REFINE_STEPS = 50
 
 class Sampler:
 
-    def __init__(self, conf: DictConfig,device='cpu') -> None:
+    def __init__(self, conf: DictConfig,device='cpu', model_cache=None, profiler=None) -> None:
         """
         Initialize sampler.
         Args:
             conf: Configuration.
         """
+        self._model_cache = model_cache
+        self.profiler = profiler if profiler is not None else StageTimings(
+            device=device, enabled=bool(getattr(conf.inference, 'profile_stages', False)))
         self.initialize(conf,device=device)
         
     def initialize(self, conf: DictConfig,device='cpu') -> None:
@@ -78,7 +84,7 @@ class Sampler:
         )
         self._openfold_clash_loss = OpenFoldClashLoss(
             link_csv_path=self.preprocess_conf.link_config, device=str(device), log_raw=False,
-            debug_print_pairs = True,
+            debug_print_pairs=bool(getattr(self.inf_conf, 'debug_clash_pairs', False)),
         )
 
 
@@ -103,9 +109,32 @@ class Sampler:
         if hasattr(self._conf.model, 'ckpt_path') and self._conf.model.ckpt_path:
             model_config.model.ckpt_path = self._conf.model.ckpt_path
         
-        model = build_design_model(model_type, device=self.device, model_config=model_config)
-        model = model.eval()
-
+        # Only weights are shared. Targets, RNG, masks, guidance and loss objects
+        # are rebuilt by initialize() for every single-design task.
+        checkpoint = os.path.realpath(str(model_config.model.get('ckpt_path', '')))
+        stamp = None
+        if os.path.isfile(checkpoint):
+            stat = os.stat(checkpoint)
+            stamp = (stat.st_size, stat.st_mtime_ns)
+        key = (str(self.device), model_type,
+               # The training YAML has unused interpolations whose datasets
+               # are absent in inference. The builder reads only needed fields.
+               json.dumps(OmegaConf.to_container(model_config, resolve=False), sort_keys=True),
+               checkpoint, stamp)
+        cache = self._model_cache
+        if cache is not None and key in cache:
+            model = cache[key]
+            # The wrapper keeps its last forward inputs for diagnostics.
+            if hasattr(model, 'last_input_feats'):
+                model.last_input_feats = None
+            self.profiler.metadata['model_cache_hits'] = self.profiler.metadata.get('model_cache_hits', 0) + 1
+            return model
+        started = self.profiler.start()
+        model = build_design_model(model_type, device=self.device, model_config=model_config).eval()
+        self.profiler.stop('model_load_seconds', started)
+        self.profiler.metadata['model_cache_misses'] = self.profiler.metadata.get('model_cache_misses', 0) + 1
+        if cache is not None:
+            cache[key] = model
         return model
 
     def _center_xyz_with_chain_and_hotspots(
@@ -994,6 +1023,9 @@ class Sampler:
                                        dtype=final_bond_sampled.dtype)
             origin_to_design_idx = {}
             for design_idx, origin_idx in enumerate(origin_pdb_idx):
+                if ((head_mask_batch is not None and head_mask_batch[design_idx])
+                        or (tail_mask_batch is not None and tail_mask_batch[design_idx])):
+                    continue  # A virtual clone must not overwrite the terminal residue's bonds.
                 if origin_idx != ('?', '-1'):
                     origin_to_design_idx[origin_idx] = design_idx
             
@@ -1233,7 +1265,7 @@ class Sampler:
                 loss = w_bond * loss_bond + w_clash * loss_clash
                 loss.backward()
 
-                if it % 5 == 0:
+                if bool(getattr(self.inf_conf, 'debug_refinement', False)) and it % 5 == 0:
                     print(f"Step {it}: Loss={loss.item():.4f} (Bond={loss_bond.item():.4f}, Clash={loss_clash.item():.4f})")
                 
                 optimizer.step()
@@ -1296,6 +1328,7 @@ class Sampler:
         ss_1: torch.Tensor = None,
     ):
         # Self-conditioning initialization
+        sampling_started = self.profiler.start()
         num_tokens = 21  # Or get from model config
         trans_sc = torch.zeros(num_batch, num_res, 3, device=self.device)
         aatypes_sc = torch.zeros(num_batch, num_res, num_tokens, device=self.device)
@@ -1352,6 +1385,8 @@ class Sampler:
             final_px0 = px0
             t_1 = t_2_val
 
+        self.profiler.stop('sampling_seconds', sampling_started)
+        reconstruction_started = self.profiler.start()
         # Final processing
         final_seq_alt = torch.argmax(aatypes_sc[..., :20], dim=-1)
         final_seq = torch.where(seq_t_1 == int(du.MASK_TOKEN_INDEX), final_seq_alt, seq_t_1.clone())
@@ -1388,6 +1423,8 @@ class Sampler:
             else:
                 traj['bond'] = None
 
+        self.profiler.stop('reconstruction_seconds', reconstruction_started)
+        writing_started = self.profiler.start()
         if out_pdb_dir is not None:
             # Separate subfolders for pre-refine and post-refine outputs
             pre_refine_dir = os.path.join(out_pdb_dir, "pre_refine")
@@ -1439,6 +1476,8 @@ class Sampler:
                         nc_anchor=masks['N_C_anchor'][b] if 'N_C_anchor' in masks else None,
                     )
 
+        self.profiler.stop('structure_write_seconds', writing_started)
+        pruning_started = self.profiler.start()
         base_matrix, valid_mask,_,_ = self._bond_coherence_loss.compute_consistency_base(
                                                             bond_matrix=final_bond_sampled,
                                                             all_atom_coords=final_x_withCN,
@@ -1451,6 +1490,20 @@ class Sampler:
         
         refine_bond_matrix = final_bond_sampled * (base_matrix < 0.65).float()
         refine_bond_matrix = smu.make_sub_doubly2doubly_stochastic(refine_bond_matrix)
+        self.profiler.stop('bond_pruning_seconds', pruning_started)
+        refinement_started = self.profiler.start()
+        closure_steps = int(self.inf_conf.get("peptide_closure_steps", 0))
+        if closure_steps > 0:
+            from BondFlow.models.peptide_closure import close_peptide_batch
+
+            final_x_withCN = close_peptide_batch(
+                final_x_withCN, masks["str_mask"], fixed_batch_data["pdb_idx"], head_mask, tail_mask,
+                final_seq, refine_bond_matrix, closure_steps,
+            )
+            final_x_withCN = iu.update_nc_node_coordinates(
+                final_x_withCN, N_C_anchor, head_mask, tail_mask, apply_offset=False
+            )
+            final_x = torch.where(final_res_mask[..., None, None].bool(), final_x_withCN, final_x)
         sidechain_model_type = getattr(self._conf.model, "sidechain_model_type", None)
         # 如果配置了 sidechain_model_type，则使用深度学习侧链模型精修；
         # 否则退回到基于 BondCoherence + Clash 的梯度下降扭转角优化。
@@ -1483,10 +1536,15 @@ class Sampler:
                 masks['bond_mask'],
                 masks['res_mask'],
                 masks['N_C_anchor'],
-                fixed_batch_data['chain_num_ids']
+                fixed_batch_data['chain_num_ids'],
+                num_steps=int(getattr(self.inf_conf, 'sidechain_refine_steps', DEFAULT_SIDECHAIN_REFINE_STEPS)),
             )
             end_time = time.time()
             print(f"Refine sidechain time: {end_time - start_time} seconds")
+        self.profiler.stop('sidechain_refine_seconds', refinement_started)
+        self.profiler.metadata['sidechain_refine_steps'] = int(getattr(
+            self.inf_conf, 'sidechain_refine_steps', DEFAULT_SIDECHAIN_REFINE_STEPS))
+        writing_started = self.profiler.start()
         # 公共的输出逻辑：不管是 sidechain 模型还是 GD，都统一在这里写精修结果
         # 获取原始PDB数据（如果可用）
         pdb_parsed = fixed_batch_data.get('pdb_parsed', None)
@@ -1506,6 +1564,7 @@ class Sampler:
             pdb_parsed=pdb_parsed,
         )
 
+        self.profiler.stop('structure_write_seconds', writing_started)
         if record_trajectory:
             return final_px0, final_x, final_seq, refine_bond_matrix, traj
         else:
